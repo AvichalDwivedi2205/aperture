@@ -1,0 +1,38 @@
+# Dependencies & build
+node_modules
+.next
+dist
+coverage
+.DS_Store
+tsconfig.tsbuildinfo
+*.tsbuildinfo
+
+# Environment variables — never commit (local secrets, examples, templates)
+.env
+.env.*
+.env.local
+.env.*.local
+.env.development
+.env.development.local
+.env.production
+.env.production.local
+.env.test
+.env.test.local
+.env.staging
+.env.staging.local
+*.env
+
+# HTML exports / offline demos
+*.html
+.vercel
+
+# Local tooling state
+.playwright-mcp/
+__pycache__/
+
+# Generated deck exports and scratch assets
+*.pptx
+*.pdf
+presentation_assets/
+landing-full.png
+ui-*.png
