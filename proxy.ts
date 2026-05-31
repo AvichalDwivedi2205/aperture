@@ -4,6 +4,7 @@ const isPublicRoute = createRouteMatcher([
   "/",
   "/apply/(.*)",
   "/interview/(.*)",
+  "/final-round/(.*)",
   "/api/(.*)",
 ]);
 

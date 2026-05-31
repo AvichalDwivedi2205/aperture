@@ -52,6 +52,63 @@ export const getCandidateProfile = query({
       .order("desc")
       .first();
 
+    const interviewTurns = interviewEvaluation
+      ? await ctx.db
+          .query("interviewTurns")
+          .withIndex("by_session", (q) => q.eq("sessionId", interviewEvaluation.sessionId))
+          .take(100)
+      : [];
+
+    const finalRoundAssignment = await ctx.db
+      .query("finalRoundAssignments")
+      .withIndex("by_application", (q) => q.eq("applicationId", args.applicationId))
+      .order("desc")
+      .first();
+
+    const projectDossier = finalRoundAssignment
+      ? await ctx.db
+          .query("projectDossiers")
+          .withIndex("by_assignment", (q) => q.eq("assignmentId", finalRoundAssignment._id))
+          .order("desc")
+          .first()
+      : null;
+
+    const projectDossierQuestions = projectDossier
+      ? await ctx.db
+          .query("projectDossierQuestions")
+          .withIndex("by_dossier", (q) => q.eq("dossierId", projectDossier._id))
+          .take(30)
+      : [];
+
+    const salesScenarios = finalRoundAssignment
+      ? await ctx.db
+          .query("salesScenarios")
+          .withIndex("by_assignment", (q) => q.eq("assignmentId", finalRoundAssignment._id))
+          .take(10)
+      : [];
+
+    const finalHiringPacket = finalRoundAssignment
+      ? await ctx.db
+          .query("finalHiringPackets")
+          .withIndex("by_assignment", (q) => q.eq("assignmentId", finalRoundAssignment._id))
+          .order("desc")
+          .first()
+      : null;
+
+    const finalRoundEvidence = finalRoundAssignment
+      ? await ctx.db
+          .query("finalRoundEvidence")
+          .withIndex("by_assignment", (q) => q.eq("assignmentId", finalRoundAssignment._id))
+          .take(100)
+      : [];
+
+    const finalRoundIntegrityEvents = finalRoundAssignment
+      ? await ctx.db
+          .query("finalRoundIntegrityEvents")
+          .withIndex("by_assignment", (q) => q.eq("assignmentId", finalRoundAssignment._id))
+          .take(100)
+      : [];
+
     return {
       application,
       candidate,
@@ -62,7 +119,15 @@ export const getCandidateProfile = query({
       interviewEvaluation: interviewEvaluation ?? null,
       report: report ?? null,
       notes,
-      invite
+      invite,
+      interviewTurns,
+      finalRoundAssignment: finalRoundAssignment ?? null,
+      projectDossier: projectDossier ?? null,
+      projectDossierQuestions,
+      salesScenarios,
+      finalHiringPacket: finalHiringPacket ?? null,
+      finalRoundEvidence,
+      finalRoundIntegrityEvents,
     };
   }
 });

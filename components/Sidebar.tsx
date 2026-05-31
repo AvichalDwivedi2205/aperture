@@ -5,6 +5,7 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { C, R } from "@/lib/design-tokens";
 import { Icon } from "@/components/ui";
+import { AuthControls } from "@/components/AuthControls";
 
 type NavEntry = { section: string } | { key: string; href: string; label: string; icon: string };
 
@@ -13,6 +14,7 @@ const navItems: NavEntry[] = [
   { key: 'dashboard', href: '/dashboard', label: 'Dashboard', icon: 'grid' },
   { key: 'roles', href: '/roles', label: 'Roles', icon: 'briefcase' },
   { key: 'create-role', href: '/roles/new', label: 'New Role', icon: 'plus' },
+  { key: 'compare', href: '/compare', label: 'Compare Finalists', icon: 'bar-chart' },
   { section: 'SYSTEM' },
   { key: 'audit', href: '/audit', label: 'Audit Log', icon: 'list' },
 ];
@@ -53,6 +55,14 @@ export function Sidebar() {
           );
         })}
       </nav>
+
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, padding: '14px 16px', borderTop: `1px solid ${C.border}` }}>
+        <div>
+          <div style={{ fontSize: 12, fontWeight: 600, color: C.text }}>Account</div>
+          <div style={{ fontSize: 11, color: C.textTer, marginTop: 2 }}>Profile and sign out</div>
+        </div>
+        <AuthControls />
+      </div>
     </div>
   );
 }

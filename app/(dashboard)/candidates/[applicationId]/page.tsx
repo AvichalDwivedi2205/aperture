@@ -24,7 +24,7 @@ import {
 } from "@/components/ui";
 
 // ─── Tab types ───────────────────────────────────────────────────────────────
-type Tab = "overview" | "ats" | "interview" | "actions";
+type Tab = "overview" | "ats" | "interview" | "final-round" | "actions";
 type ApplicationStatus = Doc<"applications">["status"];
 
 // ─── Page ────────────────────────────────────────────────────────────────────
@@ -69,8 +69,24 @@ export default function CandidateProfilePage({
       </div>
     );
 
-  const { application, candidate, role, atsEvaluation, interviewEvaluation, report, notes, invite } =
-    profile;
+  const {
+    application,
+    candidate,
+    role,
+    atsEvaluation,
+    interviewEvaluation,
+    report,
+    notes,
+    invite,
+    interviewTurns,
+    finalRoundAssignment,
+    projectDossier,
+    projectDossierQuestions,
+    salesScenarios,
+    finalHiringPacket,
+    finalRoundEvidence,
+    finalRoundIntegrityEvents,
+  } = profile;
   const atsData = atsEvaluation?.evaluation as AtsEvaluation | undefined;
   const ivData = interviewEvaluation?.evaluation as InterviewEvaluation | undefined;
 
@@ -221,6 +237,7 @@ export default function CandidateProfilePage({
               { key: "overview", label: "Overview", icon: "user" },
               { key: "ats", label: "ATS Analysis", icon: "bar-chart" },
               { key: "interview", label: "Interview", icon: "mic" },
+              { key: "final-round", label: "Final Round", icon: "award" },
               { key: "actions", label: "Actions", icon: "zap" },
             ] as { key: Tab; label: string; icon: string }[]
           ).map((t) => (
@@ -260,6 +277,19 @@ export default function CandidateProfilePage({
           <InterviewTab
             interviewEvaluation={interviewEvaluation}
             ivData={ivData}
+            interviewTurns={interviewTurns}
+          />
+        )}
+        {tab === "final-round" && (
+          <FinalRoundTab
+            applicationId={appId}
+            assignment={finalRoundAssignment}
+            dossier={projectDossier}
+            questions={projectDossierQuestions}
+            scenarios={salesScenarios}
+            packet={finalHiringPacket}
+            evidence={finalRoundEvidence}
+            integrityEvents={finalRoundIntegrityEvents}
           />
         )}
         {tab === "actions" && (
@@ -574,9 +604,11 @@ function AtsTab({
 function InterviewTab({
   interviewEvaluation,
   ivData,
+  interviewTurns,
 }: {
   interviewEvaluation: Doc<"interviewEvaluations"> | null;
   ivData: InterviewEvaluation | undefined;
+  interviewTurns: Doc<"interviewTurns">[];
 }) {
   if (!interviewEvaluation)
     return (
@@ -591,7 +623,18 @@ function InterviewTab({
   const scoreColor = score >= 80 ? C.green : score >= 60 ? C.amber : C.red;
 
   return (
-    <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 20 }}>
+    <div style={{ display: "flex", flexDirection: "column", gap: 20 }}>
+      <Card>
+        <SectionHeader title="Screening Interview Summary" />
+        <p style={{ fontSize: 12, color: C.textTer, margin: "0 0 10px" }}>
+          Generated from LiveKit screening transcript and structured interview evidence.
+        </p>
+        <p style={{ fontSize: 13, color: C.textSec, lineHeight: 1.7, margin: 0 }}>
+          {ivData?.reasoning ?? "Screening evaluation completed. Review evidence pointers below."}
+        </p>
+      </Card>
+
+      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 20 }}>
       {/* Left: score + breakdown bars */}
       <div style={{ display: "flex", flexDirection: "column", gap: 20 }}>
         <Card>
@@ -720,6 +763,218 @@ function InterviewTab({
           </Card>
         )}
       </div>
+      </div>
+
+      {interviewTurns.length > 0 && (
+        <Card>
+          <SectionHeader title="Transcript Evidence" />
+          <p style={{ fontSize: 12, color: C.textTer, margin: "0 0 14px" }}>
+            LiveKit transcript excerpts used for screening analysis.
+          </p>
+          <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+            {[...interviewTurns]
+              .sort((a, b) => a.turnIndex - b.turnIndex)
+              .slice(0, 8)
+              .map((turn) => (
+                <div
+                  key={turn._id}
+                  style={{
+                    display: "grid",
+                    gridTemplateColumns: "92px 1fr",
+                    gap: 12,
+                    padding: "11px 12px",
+                    borderRadius: R.md,
+                    background: turn.speaker === "candidate" ? C.primaryLight : C.bg,
+                    border: `1px solid ${turn.speaker === "candidate" ? C.primaryMid : C.border}`,
+                  }}
+                >
+                  <span style={{ fontSize: 11, fontWeight: 700, color: turn.speaker === "candidate" ? C.primary : C.textTer, textTransform: "uppercase" }}>
+                    {turn.speaker === "candidate" ? "Candidate" : "Aperture AI"}
+                  </span>
+                  <span style={{ fontSize: 13, color: C.textSec, lineHeight: 1.6 }}>{turn.text}</span>
+                </div>
+              ))}
+          </div>
+        </Card>
+      )}
+    </div>
+  );
+}
+
+// ─── Final Round Tab ──────────────────────────────────────────────────────────
+function FinalRoundTab({
+  applicationId,
+  assignment,
+  dossier,
+  questions,
+  scenarios,
+  packet,
+  evidence,
+  integrityEvents,
+}: {
+  applicationId: Id<"applications">;
+  assignment: Doc<"finalRoundAssignments"> | null;
+  dossier: Doc<"projectDossiers"> | null;
+  questions: Doc<"projectDossierQuestions">[];
+  scenarios: Doc<"salesScenarios">[];
+  packet: Doc<"finalHiringPackets"> | null;
+  evidence: Doc<"finalRoundEvidence">[];
+  integrityEvents: Doc<"finalRoundIntegrityEvents">[];
+}) {
+  if (!assignment) {
+    return (
+      <Card>
+        <div style={{ textAlign: "center", padding: "42px 20px" }}>
+          <Icon name="award" size={42} color={C.textMuted} />
+          <h3 style={{ fontSize: 17, color: C.text, margin: "14px 0 6px" }}>No final round scheduled</h3>
+          <p style={{ fontSize: 13, color: C.textTer, margin: "0 auto 18px", maxWidth: 520, lineHeight: 1.6 }}>
+            Schedule Tech Project Defense or Sales AI Buyer Roleplay after ATS and screening interview.
+          </p>
+          <Link href={`/candidates/${applicationId}/final-round/schedule`} style={{ textDecoration: "none" }}>
+            <Btn variant="primary" icon="award">Schedule Final Round</Btn>
+          </Link>
+        </div>
+      </Card>
+    );
+  }
+
+  const isTech = assignment.type === "tech";
+  const dossierStrengths = dossier ? parseJsonList(dossier.strengthsJson) : [];
+  const dossierRisks = dossier ? parseJsonList(dossier.risksJson) : [];
+
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 20 }}>
+      <Card>
+        <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 16, flexWrap: "wrap" }}>
+          <div>
+            <div style={{ display: "flex", alignItems: "center", gap: 9, marginBottom: 7 }}>
+              <Icon name={isTech ? "file-text" : "users"} size={19} color={C.primary} />
+              <h2 style={{ fontSize: 18, color: C.text, margin: 0 }}>
+                {isTech ? "Tech Project Defense" : "Sales AI Buyer Roleplay"}
+              </h2>
+            </div>
+            <p style={{ fontSize: 13, color: C.textSec, margin: 0 }}>
+              {isTech
+                ? "Candidate defends real project architecture, tradeoffs, failures, and production readiness."
+                : "Candidate sells through realistic buyer personas, objections, and closing pressure."}
+            </p>
+          </div>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+            <Tag active>{humanizeStatus(assignment.status)}</Tag>
+            {packet && (
+              <Link href={`/final-rounds/${assignment._id}/packet`} style={{ textDecoration: "none" }}>
+                <Btn variant="primary" size="sm" icon="file-text">Open Hiring Packet</Btn>
+              </Link>
+            )}
+            {dossier && (
+              <Link href={`/final-rounds/${assignment._id}/dossier`} style={{ textDecoration: "none" }}>
+                <Btn variant="secondary" size="sm" icon="eye">Open Dossier</Btn>
+              </Link>
+            )}
+          </div>
+        </div>
+        <div style={{ display: "flex", gap: 22, flexWrap: "wrap", marginTop: 18, paddingTop: 15, borderTop: `1px solid ${C.borderLight}` }}>
+          <MiniMetric label="Round Type" value={isTech ? "Technical" : "Sales"} />
+          <MiniMetric label="Deadline" value={new Date(assignment.deadlineAt).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" })} />
+          <MiniMetric label="Duration" value={`${isTech ? assignment.techInterviewMinutes ?? 35 : assignment.salesSessionMinutes ?? 30} min`} />
+          {packet && <MiniMetric label="Final Score" value={`${packet.overallScore}/100`} color={packet.overallScore >= 80 ? C.green : C.amber} />}
+        </div>
+      </Card>
+
+      <div style={{ display: "grid", gridTemplateColumns: "1.25fr 0.75fr", gap: 20 }}>
+        <div style={{ display: "flex", flexDirection: "column", gap: 20 }}>
+          {isTech && dossier && (
+            <Card>
+              <SectionHeader title="Project Dossier" />
+              <EvidenceBlock label="Project Summary" text={dossier.projectSummary} />
+              <EvidenceBlock label="Architecture Summary" text={dossier.architectureSummary} />
+              {questions.length > 0 && (
+                <div style={{ marginTop: 16 }}>
+                  <h4 style={{ fontSize: 13, color: C.text, margin: "0 0 9px" }}>Grounded Defense Questions</h4>
+                  <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                    {questions.slice(0, 5).map((question) => (
+                      <ListItem key={question._id} text={question.question} color={C.primary} icon="message" />
+                    ))}
+                  </div>
+                </div>
+              )}
+            </Card>
+          )}
+
+          {!isTech && scenarios.length > 0 && (
+            <Card>
+              <SectionHeader title="AI Buyer Scenarios" />
+              <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                {scenarios.map((scenario) => (
+                  <div key={scenario._id} style={{ padding: "12px 13px", border: `1px solid ${C.border}`, borderRadius: R.md, background: C.bg }}>
+                    <div style={{ fontSize: 13, color: C.text, fontWeight: 600 }}>{scenario.title}</div>
+                    <div style={{ fontSize: 12, color: C.textSec, marginTop: 5, lineHeight: 1.55 }}>{scenario.objective}</div>
+                    <div style={{ fontSize: 12, color: C.primary, marginTop: 7 }}>Buyer opens: “{scenario.openingLine}”</div>
+                  </div>
+                ))}
+              </div>
+            </Card>
+          )}
+
+          {evidence.length > 0 && (
+            <Card>
+              <SectionHeader title="Evidence Trail" />
+              <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                {evidence.map((item) => (
+                  <div key={item._id} style={{ padding: "11px 12px", borderRadius: R.md, background: C.bg, border: `1px solid ${C.border}` }}>
+                    <div style={{ fontSize: 12, color: C.primary, fontWeight: 700, marginBottom: 4 }}>{item.label}</div>
+                    <div style={{ fontSize: 13, color: C.textSec, lineHeight: 1.55 }}>{item.evidence}</div>
+                  </div>
+                ))}
+              </div>
+            </Card>
+          )}
+        </div>
+
+        <div style={{ display: "flex", flexDirection: "column", gap: 20 }}>
+          {packet ? (
+            <Card>
+              <SectionHeader title="Final Hiring Packet" />
+              <div style={{ display: "flex", alignItems: "baseline", gap: 8, marginBottom: 12 }}>
+                <span style={{ fontSize: 34, fontWeight: 800, color: packet.overallScore >= 80 ? C.green : C.amber }}>{packet.overallScore}</span>
+                <span style={{ fontSize: 12, color: C.textTer }}>/ 100</span>
+              </div>
+              <Tag active>{packet.recommendation}</Tag>
+              <p style={{ fontSize: 13, color: C.textSec, lineHeight: 1.65, margin: "14px 0 0" }}>{packet.summary}</p>
+              <div style={{ marginTop: 16 }}>
+                <h4 style={{ fontSize: 13, color: C.text, margin: "0 0 9px" }}>Decision Rationale</h4>
+                <p style={{ fontSize: 13, color: C.textSec, lineHeight: 1.6, margin: 0 }}>{packet.decisionRationale}</p>
+              </div>
+            </Card>
+          ) : (
+            <Card>
+              <SectionHeader title="Final Hiring Packet" />
+              <p style={{ fontSize: 13, color: C.textSec, lineHeight: 1.6, margin: 0 }}>
+                Packet will appear after candidate completes final interview and evidence analysis finishes.
+              </p>
+            </Card>
+          )}
+
+          {dossierStrengths.length > 0 && (
+            <Card>
+              <SectionHeader title="Technical Strengths" />
+              <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                {dossierStrengths.map((item, index) => <ListItem key={index} text={item} color={C.green} icon="check" />)}
+              </div>
+            </Card>
+          )}
+
+          {(dossierRisks.length > 0 || integrityEvents.length > 0) && (
+            <Card>
+              <SectionHeader title="Risk Flags" />
+              <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                {dossierRisks.map((item, index) => <ListItem key={index} text={item} color={C.amber} icon="alert-tri" />)}
+                {integrityEvents.map((event) => <ListItem key={event._id} text={event.detail ?? humanizeStatus(event.kind)} color={C.red} icon="shield" />)}
+              </div>
+            </Card>
+          )}
+        </div>
+      </div>
     </div>
   );
 }
@@ -772,6 +1027,17 @@ function ActionsTab({
         <Card>
           <SectionHeader title="Quick Actions" />
           <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+            <Link
+              href={`/candidates/${applicationId}/final-round/schedule`}
+              style={{ textDecoration: "none" }}
+            >
+              <ActionButton
+                icon="award"
+                label="Schedule Final Round"
+                color={C.primary}
+                onClick={() => {}}
+              />
+            </Link>
             <ActionButton
               icon="trending-up"
               label="Move Forward"
@@ -966,6 +1232,37 @@ function ActionsTab({
 }
 
 // ─── Small helper components ──────────────────────────────────────────────────
+
+function parseJsonList(value: string) {
+  try {
+    const parsed = JSON.parse(value);
+    return Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+function humanizeStatus(value: string) {
+  return value.split("_").map((part) => part.charAt(0).toUpperCase() + part.slice(1)).join(" ");
+}
+
+function MiniMetric({ label, value, color }: { label: string; value: string; color?: string }) {
+  return (
+    <div>
+      <div style={{ fontSize: 12, color: C.textTer, marginBottom: 3 }}>{label}</div>
+      <div style={{ fontSize: 13, color: color ?? C.text, fontWeight: 600 }}>{value}</div>
+    </div>
+  );
+}
+
+function EvidenceBlock({ label, text }: { label: string; text: string }) {
+  return (
+    <div style={{ marginTop: 12 }}>
+      <h4 style={{ fontSize: 13, color: C.text, margin: "0 0 5px" }}>{label}</h4>
+      <p style={{ fontSize: 13, color: C.textSec, lineHeight: 1.65, margin: 0 }}>{text}</p>
+    </div>
+  );
+}
 
 function TabBtn({
   children,
