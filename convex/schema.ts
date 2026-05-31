@@ -14,6 +14,17 @@ import {
   resumeExtract,
   rubric,
 } from "./validators";
+import {
+  finalRecommendation,
+  finalRoundAssignmentStatus,
+  finalRoundIntegrityKind,
+  finalRoundInvitePurpose,
+  finalRoundInviteStatus,
+  finalRoundJobStatus,
+  finalRoundSessionMode,
+  finalRoundSessionStatus,
+  finalRoundType,
+} from "./finalRoundValidators";
 
 export default defineSchema({
   companies: defineTable({
@@ -266,5 +277,234 @@ export default defineSchema({
     authorId: v.string(),
     text: v.string(),
     createdAt: v.number()
+  }).index("by_application", ["applicationId"]),
+
+  finalRoundAssignments: defineTable({
+    applicationId: v.id("applications"),
+    companyId: v.id("companies"),
+    roleId: v.id("roles"),
+    candidateId: v.id("candidates"),
+    type: finalRoundType,
+    status: finalRoundAssignmentStatus,
+    deadlineAt: v.number(),
+    durationDays: v.number(),
+    techInterviewMinutes: v.optional(v.number()),
+    salesSessionMinutes: v.optional(v.number()),
+    salesProduct: v.optional(v.string()),
+    salesProductSummary: v.optional(v.string()),
+    salesTargetCustomer: v.optional(v.string()),
+    salesBuyerType: v.optional(v.string()),
+    salesSeniority: v.optional(v.string()),
+    salesMotion: v.optional(v.string()),
+    salesDifficulty: v.optional(v.string()),
+    salesEvaluationFocus: v.optional(v.string()),
+    salesDifferentiators: v.optional(v.string()),
+    salesPricingNote: v.optional(v.string()),
+    salesCompetitors: v.optional(v.string()),
+    salesCommonObjections: v.optional(v.string()),
+    salesPersonaKeysJson: v.optional(v.string()),
+    createdBy: v.string(),
+    createdAt: v.number(),
+    updatedAt: v.number(),
   }).index("by_application", ["applicationId"])
+    .index("by_company_and_status", ["companyId", "status"])
+    .index("by_role", ["roleId"]),
+
+  finalRoundInvites: defineTable({
+    assignmentId: v.id("finalRoundAssignments"),
+    purpose: finalRoundInvitePurpose,
+    tokenHash: v.string(),
+    status: finalRoundInviteStatus,
+    expiresAt: v.number(),
+    createdAt: v.number(),
+    updatedAt: v.number(),
+  }).index("by_assignment", ["assignmentId"])
+    .index("by_token_hash", ["tokenHash"]),
+
+  techChallenges: defineTable({
+    assignmentId: v.id("finalRoundAssignments"),
+    title: v.string(),
+    brief: v.string(),
+    evaluationCriteria: v.string(),
+    source: v.union(v.literal("manual"), v.literal("ai_draft")),
+    createdAt: v.number(),
+    updatedAt: v.number(),
+  }).index("by_assignment", ["assignmentId"]),
+
+  techSubmissions: defineTable({
+    assignmentId: v.id("finalRoundAssignments"),
+    demoVideoUrl: v.string(),
+    implementationDocStorageId: v.id("_storage"),
+    implementationDocName: v.string(),
+    implementationDocMimeType: v.string(),
+    liveProductUrl: v.optional(v.string()),
+    aiToolsNote: v.optional(v.string()),
+    productionImprovements: v.optional(v.string()),
+    submittedAt: v.number(),
+  }).index("by_assignment", ["assignmentId"]),
+
+  techDemoAnalyses: defineTable({
+    assignmentId: v.id("finalRoundAssignments"),
+    provider: v.string(),
+    model: v.string(),
+    summary: v.string(),
+    claimsJson: v.string(),
+    completionChecklistJson: v.string(),
+    risksJson: v.string(),
+    createdAt: v.number(),
+  }).index("by_assignment", ["assignmentId"]),
+
+  techDocumentAnalyses: defineTable({
+    assignmentId: v.id("finalRoundAssignments"),
+    provider: v.string(),
+    model: v.string(),
+    summary: v.string(),
+    architectureSummary: v.string(),
+    claimsJson: v.string(),
+    assumptionsJson: v.string(),
+    risksJson: v.string(),
+    createdAt: v.number(),
+  }).index("by_assignment", ["assignmentId"]),
+
+  projectDossiers: defineTable({
+    assignmentId: v.id("finalRoundAssignments"),
+    provider: v.string(),
+    model: v.string(),
+    projectSummary: v.string(),
+    architectureSummary: v.string(),
+    mainClaimsJson: v.string(),
+    completionChecklistJson: v.string(),
+    assumptionsJson: v.string(),
+    strengthsJson: v.string(),
+    weaknessesJson: v.string(),
+    risksJson: v.string(),
+    probeAreasJson: v.string(),
+    createdAt: v.number(),
+  }).index("by_assignment", ["assignmentId"]),
+
+  projectDossierQuestions: defineTable({
+    assignmentId: v.id("finalRoundAssignments"),
+    dossierId: v.id("projectDossiers"),
+    questionIndex: v.number(),
+    question: v.string(),
+    probeArea: v.string(),
+    createdAt: v.number(),
+  }).index("by_assignment", ["assignmentId"])
+    .index("by_dossier", ["dossierId"]),
+
+  salesPersonas: defineTable({
+    companyId: v.id("companies"),
+    key: v.string(),
+    name: v.string(),
+    subtitle: v.string(),
+    voiceId: v.string(),
+    behaviorPrompt: v.string(),
+    accentColor: v.string(),
+    createdAt: v.number(),
+    updatedAt: v.number(),
+  }).index("by_company", ["companyId"])
+    .index("by_company_and_key", ["companyId", "key"]),
+
+  salesScenarios: defineTable({
+    assignmentId: v.id("finalRoundAssignments"),
+    personaKey: v.string(),
+    scenarioIndex: v.number(),
+    title: v.string(),
+    objective: v.string(),
+    openingLine: v.string(),
+    buyerContext: v.string(),
+    createdAt: v.number(),
+  }).index("by_assignment", ["assignmentId"]),
+
+  finalRoundSessions: defineTable({
+    assignmentId: v.id("finalRoundAssignments"),
+    inviteId: v.id("finalRoundInvites"),
+    livekitRoomName: v.string(),
+    mode: finalRoundSessionMode,
+    status: finalRoundSessionStatus,
+    startedAt: v.optional(v.number()),
+    completedAt: v.optional(v.number()),
+    createdAt: v.number(),
+    updatedAt: v.number(),
+  }).index("by_assignment", ["assignmentId"])
+    .index("by_invite", ["inviteId"])
+    .index("by_room", ["livekitRoomName"]),
+
+  finalRoundTurns: defineTable({
+    sessionId: v.id("finalRoundSessions"),
+    scenarioIndex: v.optional(v.number()),
+    speaker: v.union(v.literal("agent"), v.literal("candidate")),
+    participantIdentity: v.string(),
+    turnIndex: v.number(),
+    text: v.string(),
+    atMs: v.optional(v.number()),
+    createdAt: v.number(),
+  }).index("by_session", ["sessionId"]),
+
+  finalRoundIntegrityEvents: defineTable({
+    assignmentId: v.id("finalRoundAssignments"),
+    sessionId: v.id("finalRoundSessions"),
+    kind: finalRoundIntegrityKind,
+    detail: v.optional(v.string()),
+    createdAt: v.number(),
+  }).index("by_assignment", ["assignmentId"])
+    .index("by_session", ["sessionId"]),
+
+  finalRoundEvidence: defineTable({
+    assignmentId: v.id("finalRoundAssignments"),
+    source: v.union(
+      v.literal("resume"),
+      v.literal("screening"),
+      v.literal("demo_video"),
+      v.literal("technical_doc"),
+      v.literal("project_defense"),
+      v.literal("sales_roleplay"),
+    ),
+    label: v.string(),
+    evidence: v.string(),
+    createdAt: v.number(),
+  }).index("by_assignment", ["assignmentId"]),
+
+  finalHiringPackets: defineTable({
+    assignmentId: v.id("finalRoundAssignments"),
+    type: finalRoundType,
+    recommendation: finalRecommendation,
+    overallScore: v.number(),
+    scoresJson: v.string(),
+    summary: v.string(),
+    strengthsJson: v.string(),
+    concernsJson: v.string(),
+    riskFlagsJson: v.string(),
+    followUpQuestionsJson: v.string(),
+    decisionRationale: v.string(),
+    integrityReviewRequired: v.boolean(),
+    createdAt: v.number(),
+  }).index("by_assignment", ["assignmentId"]),
+
+  finalPacketItems: defineTable({
+    packetId: v.id("finalHiringPackets"),
+    assignmentId: v.id("finalRoundAssignments"),
+    kind: v.union(
+      v.literal("best_moment"),
+      v.literal("weak_moment"),
+      v.literal("persona_breakdown"),
+      v.literal("evidence"),
+    ),
+    title: v.string(),
+    detail: v.string(),
+    createdAt: v.number(),
+  }).index("by_packet", ["packetId"])
+    .index("by_assignment", ["assignmentId"]),
+
+  finalRoundJobs: defineTable({
+    assignmentId: v.id("finalRoundAssignments"),
+    kind: v.string(),
+    status: finalRoundJobStatus,
+    provider: v.string(),
+    model: v.string(),
+    lastError: v.optional(v.string()),
+    createdAt: v.number(),
+    updatedAt: v.number(),
+  }).index("by_assignment", ["assignmentId"])
+    .index("by_assignment_and_kind", ["assignmentId", "kind"])
 });

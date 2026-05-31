@@ -148,4 +148,66 @@ http.route({
   })
 });
 
+http.route({
+  path: "/api/agent/final-round/session-plan",
+  method: "POST",
+  handler: httpAction(async (ctx, req) => {
+    if (req.headers.get("x-agent-secret") !== process.env.AGENT_SHARED_SECRET) {
+      return new Response("Unauthorized", { status: 401 });
+    }
+    const body = await req.json();
+    const plan = await ctx.runQuery(internal.finalRounds.getAgentPlan, { sessionId: body.sessionId });
+    return Response.json(plan);
+  }),
+});
+
+http.route({
+  path: "/api/agent/final-round/turn",
+  method: "POST",
+  handler: httpAction(async (ctx, req) => {
+    if (req.headers.get("x-agent-secret") !== process.env.AGENT_SHARED_SECRET) {
+      return new Response("Unauthorized", { status: 401 });
+    }
+    const body = await req.json();
+    await ctx.runMutation(internal.finalRounds.recordTurnInternal, {
+      sessionId: body.sessionId,
+      scenarioIndex: body.scenarioIndex,
+      speaker: body.speaker,
+      participantIdentity: body.participantIdentity,
+      turnIndex: body.turnIndex,
+      text: body.text,
+      atMs: body.atMs,
+    });
+    return Response.json({ ok: true });
+  }),
+});
+
+http.route({
+  path: "/api/agent/final-round/session-complete",
+  method: "POST",
+  handler: httpAction(async (ctx, req) => {
+    if (req.headers.get("x-agent-secret") !== process.env.AGENT_SHARED_SECRET) {
+      return new Response("Unauthorized", { status: 401 });
+    }
+    const body = await req.json();
+    return Response.json(await ctx.runMutation(internal.finalRounds.markSessionCompletedInternal, { sessionId: body.sessionId }));
+  }),
+});
+
+http.route({
+  path: "/api/agent/final-round/session-failed",
+  method: "POST",
+  handler: httpAction(async (ctx, req) => {
+    if (req.headers.get("x-agent-secret") !== process.env.AGENT_SHARED_SECRET) {
+      return new Response("Unauthorized", { status: 401 });
+    }
+    const body = await req.json();
+    await ctx.runMutation(internal.finalRounds.markSessionFailedInternal, {
+      sessionId: body.sessionId,
+      reason: body.reason || "Agent failed",
+    });
+    return Response.json({ ok: true });
+  }),
+});
+
 export default http;
