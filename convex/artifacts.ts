@@ -107,15 +107,34 @@ export const saveInterviewEvaluation = internalMutation({
   },
   handler: async (ctx, args) => {
     const validated: InterviewEvaluation = interviewEvaluationSchema.parse(args.evaluation);
+    const sessionId = args.sessionId as Id<"interviewSessions">;
+    const applicationId = args.applicationId as Id<"applications">;
+    const now = Date.now();
+    const existing = await ctx.db
+      .query("interviewEvaluations")
+      .withIndex("by_session", (q) => q.eq("sessionId", sessionId))
+      .first();
+
+    if (existing) {
+      await ctx.db.patch(existing._id, {
+        provider: args.provider,
+        model: args.model,
+        overallScore: validated.overallScore,
+        recommendation: validated.recommendation,
+        evaluation: validated,
+      });
+      return existing._id;
+    }
+
     return ctx.db.insert("interviewEvaluations", {
-      applicationId: args.applicationId as Id<"applications">,
-      sessionId: args.sessionId as Id<"interviewSessions">,
+      applicationId,
+      sessionId,
       provider: args.provider,
       model: args.model,
       overallScore: validated.overallScore,
       recommendation: validated.recommendation,
       evaluation: validated,
-      createdAt: Date.now()
+      createdAt: now,
     });
   }
 });
@@ -128,12 +147,29 @@ export const saveReport = internalMutation({
     report
   },
   handler: async (ctx, args) => {
+    const applicationId = args.applicationId as Id<"applications">;
+    const now = Date.now();
+    const existing = await ctx.db
+      .query("reports")
+      .withIndex("by_application", (q) => q.eq("applicationId", applicationId))
+      .order("desc")
+      .first();
+
+    if (existing) {
+      await ctx.db.patch(existing._id, {
+        title: args.title,
+        recommendation: args.recommendation,
+        report: args.report,
+      });
+      return existing._id;
+    }
+
     return ctx.db.insert("reports", {
-      applicationId: args.applicationId as Id<"applications">,
+      applicationId,
       title: args.title,
       recommendation: args.recommendation,
       report: args.report,
-      createdAt: Date.now()
+      createdAt: now,
     });
   }
 });

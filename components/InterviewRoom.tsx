@@ -1,20 +1,25 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { useQuery } from "convex/react";
+import { api } from "@/convex/_generated/api";
+import type { Id } from "@/convex/_generated/dataModel";
 import {
+  AudioTrack,
   LiveKitRoom,
   useRoomContext,
-  RoomAudioRenderer,
   useConnectionState,
   useLocalParticipant,
   useMediaDeviceSelect,
   useRemoteParticipants,
+  useTracks,
   useTrackVolume,
 } from "@livekit/components-react";
 import {
   ConnectionState,
   ParticipantEvent,
   RoomEvent,
+  Track,
   type LocalAudioTrack,
   type RemoteParticipant,
 } from "livekit-client";
@@ -33,14 +38,23 @@ type InterviewRoomProps = {
   onDisconnect?: () => void;
   onError?: (message: string) => void;
   onRetryAgent?: () => Promise<void>;
-  onEndInterview?: () => Promise<void>;
-  onEnd?: () => void;
+  onEndInterview?: () => Promise<{ ok: boolean; reason?: string } | void>;
+  onEnd?: (outcome: InterviewEndOutcome) => void;
   sessionFinalized?: boolean;
+  sessionId?: Id<"interviewSessions">;
+  tokenHash?: string;
 };
+
+export type InterviewEndOutcome = "completed" | "evaluation_failed" | "connection_lost";
 
 const CONTROL_TOPIC = "aperture.interview.control";
 const STATE_TOPIC = "aperture.interview.state";
 const COMMIT_FALLBACK_MS = 3500;
+const AUDIO_CAPTURE_OPTIONS = {
+  noiseSuppression: true,
+  echoCancellation: true,
+  autoGainControl: true,
+} as const;
 
 type AgentSessionState = "initializing" | "idle" | "listening" | "thinking" | "speaking";
 
@@ -58,17 +72,15 @@ export function InterviewRoom({
   onEndInterview,
   onEnd,
   sessionFinalized = false,
+  sessionId,
+  tokenHash,
 }: InterviewRoomProps) {
   return (
     <LiveKitRoom
       token={token}
       serverUrl={serverUrl}
       connect={true}
-      audio={{
-        noiseSuppression: true,
-        echoCancellation: true,
-        autoGainControl: true,
-      }}
+      audio={false}
       video={false}
       onConnected={onSessionStart}
       onDisconnected={onDisconnect}
@@ -86,21 +98,11 @@ export function InterviewRoom({
         onEndInterview={onEndInterview}
         onEnd={onEnd}
         sessionFinalized={sessionFinalized}
+        sessionId={sessionId}
+        tokenHash={tokenHash}
       />
     </LiveKitRoom>
   );
-}
-
-function getPlanQuestions(interviewPlan?: InterviewPlan | null): string[] {
-  const questions = interviewPlan?.questions?.map((q) => q.question).filter(Boolean) ?? [];
-  if (questions.length > 0) return questions;
-  return [
-    "Tell me about your experience and how it connects to this role.",
-    "Walk me through a project you are proud of. What decisions did you make?",
-    "How do you approach solving ambiguous technical or product problems?",
-    "Describe a challenging collaboration moment. How did you handle it?",
-    "What interests you about this role, and where do you see yourself contributing most?",
-  ];
 }
 
 function InterviewView({
@@ -112,15 +114,19 @@ function InterviewView({
   onEndInterview,
   onEnd,
   sessionFinalized = false,
+  sessionId,
+  tokenHash,
 }: {
   roleName: string;
   companyName: string;
   interviewPlan?: InterviewPlan | null;
   startedAt?: number;
   onRetryAgent?: () => Promise<void>;
-  onEndInterview?: () => Promise<void>;
-  onEnd?: () => void;
+  onEndInterview?: () => Promise<{ ok: boolean; reason?: string } | void>;
+  onEnd?: (outcome: InterviewEndOutcome) => void;
   sessionFinalized?: boolean;
+  sessionId?: Id<"interviewSessions">;
+  tokenHash?: string;
 }) {
   const room = useRoomContext();
   const connectionState = useConnectionState();
@@ -138,13 +144,20 @@ function InterviewView({
   const [turnCommitted, setTurnCommitted] = useState(false);
   const [interviewFinalizing, setInterviewFinalizing] = useState(sessionFinalized);
   const [controlError, setControlError] = useState("");
-  const questions = getPlanQuestions(interviewPlan);
+  const remoteEndHandledRef = useRef(false);
+  const micEnabledOnceRef = useRef(false);
+  const agentHasSpokenRef = useRef(false);
+  const duplicateAgentCleanupRequestedRef = useRef(false);
+  const sessionOutcome = useQuery(
+    api.interviewSessions.getCandidateSessionOutcome,
+    sessionId && tokenHash ? { sessionId, tokenHash } : "skip",
+  );
   const totalDuration = (interviewPlan?.totalMinutes ?? 8) * 60;
   const progress = Math.min(elapsed / totalDuration, 1);
-  const agentParticipant =
-    remoteParticipants.find((participant) =>
-      /agent|interviewer|assistant/i.test(participant.identity)
-    ) ?? remoteParticipants[0];
+  const agentParticipants = remoteParticipants.filter((participant) =>
+    /agent|interviewer|assistant/i.test(participant.identity)
+  );
+  const agentParticipant = agentParticipants[0] ?? remoteParticipants[0];
   const agentParticipantIdentity = agentParticipant?.identity ?? "";
   const agentJoined = Boolean(agentParticipant);
   const hasAgentState = agentSessionState !== null;
@@ -153,7 +166,7 @@ function InterviewView({
   const agentBusy = hasAgentState
     ? agentSessionState === "initializing" || agentSessionState === "thinking" || agentSessionState === "speaking"
     : stableLivekitAgentSpeaking;
-  const doneButtonLabel = hasStartedInterview ? "Done answering" : "I'm ready";
+  const doneButtonLabel = "Done answering";
   const status = getInterviewStatus({
     connectionState,
     agentJoined,
@@ -222,6 +235,62 @@ function InterviewView({
   }, [agentParticipant, agentParticipantIdentity, room]);
 
   useEffect(() => {
+    if (agentSpeaking) {
+      agentHasSpokenRef.current = true;
+    }
+  }, [agentSpeaking]);
+
+  // Keep the candidate's mic off until the AI finishes its introduction, then
+  // enable it once so they can give their name and a brief self-introduction.
+  useEffect(() => {
+    if (micEnabledOnceRef.current || interviewFinalizing) return;
+    if (!agentJoined || !agentHasSpokenRef.current || agentBusy) return;
+    micEnabledOnceRef.current = true;
+    setHasStartedInterview(true);
+    void room.localParticipant
+      .setMicrophoneEnabled(true, AUDIO_CAPTURE_OPTIONS)
+      .catch((error: Error) => setControlError(error.message));
+  }, [agentBusy, agentJoined, agentSpeaking, interviewFinalizing, room]);
+
+  const finishInterview = useCallback(
+    async (outcome: InterviewEndOutcome) => {
+      setInterviewFinalizing(true);
+      let resolvedOutcome = outcome;
+      try {
+        const result = await onEndInterview?.();
+        if (result && "ok" in result) {
+          resolvedOutcome = result.ok
+            ? "completed"
+            : result.reason === "missing_candidate_transcript"
+              ? "evaluation_failed"
+              : "connection_lost";
+        }
+      } finally {
+        room.disconnect();
+        onEnd?.(resolvedOutcome);
+      }
+    },
+    [onEnd, onEndInterview, room],
+  );
+
+  useEffect(() => {
+    if (remoteEndHandledRef.current || !sessionOutcome) return;
+    if (sessionOutcome.sessionStatus === "completed") {
+      remoteEndHandledRef.current = true;
+      void finishInterview("completed");
+      return;
+    }
+    if (sessionOutcome.sessionStatus === "failed") {
+      remoteEndHandledRef.current = true;
+      void finishInterview(
+        sessionOutcome.applicationStatus === "Evaluation Failed"
+          ? "evaluation_failed"
+          : "connection_lost",
+      );
+    }
+  }, [finishInterview, sessionOutcome]);
+
+  useEffect(() => {
     const decoder = new TextDecoder();
     const handleData = (
       payload: Uint8Array,
@@ -233,19 +302,28 @@ function InterviewView({
         return;
       }
       try {
-        const message = JSON.parse(decoder.decode(payload)) as { type?: string; state?: string };
+        const message = JSON.parse(decoder.decode(payload)) as {
+          type?: string;
+          state?: string;
+          reason?: string;
+        };
         if (message.type === "interview_closing") {
           setInterviewFinalizing(true);
           setTurnCommitted(false);
           return;
         }
+        if (message.type === "interview_failed") {
+          remoteEndHandledRef.current = true;
+          void finishInterview(
+            message.reason === "missing_candidate_transcript"
+              ? "evaluation_failed"
+              : "connection_lost",
+          );
+          return;
+        }
         if (message.type === "interview_completed") {
-          setInterviewFinalizing(true);
-          void (async () => {
-            await onEndInterview?.();
-            room.disconnect();
-            onEnd?.();
-          })();
+          remoteEndHandledRef.current = true;
+          void finishInterview("completed");
           return;
         }
         if (
@@ -266,7 +344,7 @@ function InterviewView({
     return () => {
       room.off(RoomEvent.DataReceived, handleData);
     };
-  }, [onEnd, onEndInterview, room]);
+  }, [finishInterview, room]);
 
   useEffect(() => {
     if (sessionFinalized || !onRetryAgent || agentJoined || connectionState !== ConnectionState.Connected || agentRetryCount >= 3) {
@@ -279,13 +357,23 @@ function InterviewView({
     return () => window.clearTimeout(timeout);
   }, [agentJoined, agentRetryCount, connectionState, onRetryAgent, sessionFinalized]);
 
+  useEffect(() => {
+    if (agentParticipants.length <= 1) {
+      duplicateAgentCleanupRequestedRef.current = false;
+      return;
+    }
+    if (!onRetryAgent || duplicateAgentCleanupRequestedRef.current) return;
+    duplicateAgentCleanupRequestedRef.current = true;
+    void onRetryAgent().catch(() => {
+      duplicateAgentCleanupRequestedRef.current = false;
+    });
+  }, [agentParticipants.length, onRetryAgent]);
+
   const handleDoneAnswering = () => {
-    const action = hasStartedInterview ? "done_answering" : "ready_to_begin";
     setControlError("");
-    setHasStartedInterview(true);
     setTurnCommitted(true);
     void room.localParticipant.publishData(
-      new TextEncoder().encode(JSON.stringify({ type: action })),
+      new TextEncoder().encode(JSON.stringify({ type: "done_answering" })),
       { reliable: true, topic: CONTROL_TOPIC }
     ).catch(() => {
       setTurnCommitted(false);
@@ -295,7 +383,7 @@ function InterviewView({
 
   return (
     <div style={{ minHeight: "100vh", background: "#FAFBFE", display: "flex", flexDirection: "column", animation: "fadeIn 0.3s ease" }}>
-      <RoomAudioRenderer />
+      <InterviewAudioRenderer participantIdentity={agentParticipantIdentity} />
 
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 16, padding: "16px 24px", borderBottom: `1px solid ${C.borderLight}` }}>
         <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
@@ -403,11 +491,6 @@ function InterviewView({
               Room connected. Agent dispatch requested. If this stays here, the agent job has not joined or exited early.
             </p>
           )}
-          {questions.length > 0 && (
-            <p style={{ marginTop: 14, fontSize: 13, color: C.textTer }}>
-              Plan loaded with {questions.length} interview question{questions.length === 1 ? "" : "s"}.
-            </p>
-          )}
         </div>
       </div>
 
@@ -428,7 +511,7 @@ function InterviewView({
         <Btn
           variant="primary"
           icon="check"
-          disabled={interviewFinalizing || agentBusy || !agentJoined || turnCommitted}
+          disabled={interviewFinalizing || agentBusy || !agentJoined || turnCommitted || !hasStartedInterview}
           onClick={handleDoneAnswering}
         >
           {doneButtonLabel}
@@ -439,12 +522,8 @@ function InterviewView({
           icon="x"
           disabled={interviewFinalizing}
           onClick={() => {
-            setInterviewFinalizing(true);
-            void (async () => {
-              await onEndInterview?.();
-              room.disconnect();
-              onEnd?.();
-            })();
+            remoteEndHandledRef.current = true;
+            void finishInterview("completed");
           }}
         >
           End Interview
@@ -615,20 +694,30 @@ function getInterviewStatus({
       bg: C.primaryLight,
     };
   }
-  if (!micEnabled) {
-    return {
-      label: "Microphone not publishing",
-      help: "Allow microphone access so interviewer can hear you.",
-      color: C.red,
-      bg: C.redLight,
-    };
-  }
   if (!agentJoined) {
     return {
       label: "Waiting for AI interviewer",
       help: "Room is live. Waiting for AI interviewer to join.",
       color: C.amber,
       bg: C.amberLight,
+    };
+  }
+  if (!hasStartedInterview) {
+    return {
+      label: agentSpeaking ? "AI interviewer is introducing the interview" : "Interview starting",
+      help: agentSpeaking
+        ? "Your mic is off while the interviewer introduces the interview. It turns on automatically when it's your turn."
+        : "Listen to the introduction. Your mic stays off until the interviewer finishes.",
+      color: C.primary,
+      bg: C.primaryLight,
+    };
+  }
+  if (!micEnabled) {
+    return {
+      label: "Microphone not publishing",
+      help: "Allow microphone access so interviewer can hear you.",
+      color: C.red,
+      bg: C.redLight,
     };
   }
   if (agentSpeaking) {
@@ -656,12 +745,10 @@ function getInterviewStatus({
     };
   }
   return {
-    label: turnCommitted ? "Answer submitted" : hasStartedInterview ? "Your turn" : "Getting started",
+    label: turnCommitted ? "Answer submitted" : "Your turn",
     help: turnCommitted
       ? "The AI interviewer is preparing a response."
-      : hasStartedInterview
-        ? "Answer at your own pace, then tap Done answering."
-        : "Listen to the welcome, then tap I'm ready when you want to begin.",
+      : "Answer at your own pace, then tap Done answering.",
     color: C.green,
     bg: C.greenLight,
   };
@@ -672,6 +759,29 @@ function connectionLabel(state: ConnectionState) {
   if (state === ConnectionState.Connecting) return "Connecting";
   if (state === ConnectionState.Reconnecting || state === ConnectionState.SignalReconnecting) return "Reconnecting";
   return "Disconnected";
+}
+
+function InterviewAudioRenderer({ participantIdentity }: { participantIdentity: string }) {
+  const tracks = useTracks(
+    [Track.Source.Microphone, Track.Source.ScreenShareAudio, Track.Source.Unknown],
+    { updateOnlyOn: [], onlySubscribed: true },
+  ).filter(
+    (track) =>
+      !track.participant.isLocal &&
+      track.participant.identity === participantIdentity &&
+      track.publication.kind === Track.Kind.Audio,
+  );
+
+  return (
+    <div style={{ display: "none" }}>
+      {tracks.map((track) => (
+        <AudioTrack
+          key={`${track.participant.identity}:${track.publication.trackSid}`}
+          trackRef={track}
+        />
+      ))}
+    </div>
+  );
 }
 
 function StatusPill({ label, active }: { label: string; active: boolean }) {

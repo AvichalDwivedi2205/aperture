@@ -1,4 +1,10 @@
-import { internalMutation, internalQuery, mutation, query, type MutationCtx } from "./_generated/server";
+import {
+  internalMutation,
+  internalQuery,
+  mutation,
+  query,
+  type MutationCtx,
+} from "./_generated/server";
 import { internal } from "./_generated/api";
 import { v } from "convex/values";
 import type { Id } from "./_generated/dataModel";
@@ -58,6 +64,14 @@ function buildResumeSummary(resumeExtract: ResumeExtract | null | undefined) {
     experienceHighlights: resumeExtract.experience
       .slice(0, 3)
       .map((item) => `${item.title} at ${item.company}`),
+    // Richer per-role detail so the agent can ground questions in real projects
+    // even when no LLM-generated interview plan exists yet.
+    experience: resumeExtract.experience.slice(0, 3).map((item) => ({
+      title: item.title,
+      company: item.company,
+      highlight: (item.highlights ?? [])[0] ?? "",
+    })),
+    vagueClaims: (resumeExtract.vagueClaims ?? []).slice(0, 5),
   };
 }
 
@@ -103,23 +117,19 @@ async function finalizeSessionCompletion(
   const session = await ctx.db.get(sessionId);
   if (!session) return { ok: false as const, reason: "not_found" as const };
   const alreadyCompleted = session.status === "completed";
-
   const now = Date.now();
-  if (!alreadyCompleted) {
-    await ctx.db.patch(sessionId, {
-      status: "completed",
-      completedAt: session.completedAt ?? now,
-      updatedAt: now,
-    });
-  }
-
-  const invite = await ctx.db.get(session.inviteId);
-  if (invite && invite.status !== "completed") {
-    await ctx.db.patch(invite._id, { status: "completed", updatedAt: now });
-  }
 
   const application = await ctx.db.get(session.applicationId);
-  if (!application) return { ok: true as const, alreadyCompleted };
+  if (!application) {
+    if (!alreadyCompleted) {
+      await ctx.db.patch(sessionId, {
+        status: "completed",
+        completedAt: session.completedAt ?? now,
+        updatedAt: now,
+      });
+    }
+    return { ok: true as const, alreadyCompleted };
+  }
 
   const role = await ctx.db.get(application.roleId);
   const candidate = await ctx.db.get(application.candidateId);
@@ -151,9 +161,14 @@ async function finalizeSessionCompletion(
   const turns = await ctx.db
     .query("interviewTurns")
     .withIndex("by_session", (q) => q.eq("sessionId", sessionId))
-    .take(200);
+    .collect();
 
-  const rawTranscript = turns.map((t) => ({
+  const orderedTurns = turns
+    .slice()
+    .sort((a, b) => a.turnIndex - b.turnIndex || a.createdAt - b.createdAt)
+    .slice(-200);
+
+  const rawTranscript = orderedTurns.map((t) => ({
     speaker: t.speaker,
     text: t.text,
     atMs: t.atMs,
@@ -169,6 +184,11 @@ async function finalizeSessionCompletion(
     : buildAnswerSummaryTranscript(answers);
 
   if (!hasUsableCandidateTranscript(transcript)) {
+    await ctx.db.patch(sessionId, {
+      status: "failed",
+      completedAt: session.completedAt ?? now,
+      updatedAt: now,
+    });
     await ctx.db.patch(session.applicationId, {
       status: "Evaluation Failed",
       updatedAt: now,
@@ -177,7 +197,22 @@ async function finalizeSessionCompletion(
       ok: false as const,
       alreadyCompleted,
       reason: "missing_candidate_transcript" as const,
+      sessionStatus: "failed" as const,
+      applicationStatus: "Evaluation Failed" as const,
     };
+  }
+
+  if (!alreadyCompleted) {
+    await ctx.db.patch(sessionId, {
+      status: "completed",
+      completedAt: session.completedAt ?? now,
+      updatedAt: now,
+    });
+  }
+
+  const invite = await ctx.db.get(session.inviteId);
+  if (invite && invite.status !== "completed") {
+    await ctx.db.patch(invite._id, { status: "completed", updatedAt: now });
   }
 
   await ctx.runMutation(internal.llmJobs.enqueueJob, {
@@ -198,6 +233,8 @@ async function finalizeSessionCompletion(
     },
   });
 
+  await ctx.scheduler.runAfter(0, internal.llmRunner.processNextJob, {});
+
   if (!alreadyCompleted || application.status === "Evaluation Failed") {
     await ctx.db.patch(session.applicationId, {
       status: "Interview Completed",
@@ -205,7 +242,12 @@ async function finalizeSessionCompletion(
     });
   }
 
-  return { ok: true as const, alreadyCompleted };
+  return {
+    ok: true as const,
+    alreadyCompleted,
+    sessionStatus: "completed" as const,
+    applicationStatus: "Interview Completed" as const,
+  };
 }
 
 export const validateInviteAndCreateSession = mutation({
@@ -230,6 +272,47 @@ export const validateInviteAndCreateSession = mutation({
       .withIndex("by_application", (q) => q.eq("applicationId", invite.applicationId))
       .order("desc")
       .first();
+
+    // Manual invites skip the ATS gate that normally generates the plan, so the
+    // candidate would interview on the resume-grounded fallback only. If a resume
+    // extract exists but no plan does, kick off plan generation now. A stable
+    // inputHash dedups across repeated page opens.
+    if (!plan) {
+      const resumeExtract = await ctx.db
+        .query("resumeExtracts")
+        .withIndex("by_application", (q) => q.eq("applicationId", invite.applicationId))
+        .order("desc")
+        .first();
+
+      if (resumeExtract) {
+        const rubric = await ctx.db
+          .query("roleRubrics")
+          .withIndex("by_role", (q) => q.eq("roleId", application.roleId))
+          .order("desc")
+          .first();
+        const atsEvaluation = await ctx.db
+          .query("atsEvaluations")
+          .withIndex("by_application", (q) => q.eq("applicationId", invite.applicationId))
+          .order("desc")
+          .first();
+
+        await ctx.runMutation(internal.llmJobs.enqueueJob, {
+          kind: "generate_interview_plan",
+          entityId: String(invite.applicationId),
+          entityTable: "applications",
+          inputHash: `plan_${invite.applicationId}`,
+          inputSnapshot: {
+            applicationId: String(invite.applicationId),
+            roleId: String(application.roleId),
+            roleRubric: rubric?.rubric ?? null,
+            resumeExtract: resumeExtract.extract ?? null,
+            atsEvaluation: atsEvaluation?.evaluation ?? null,
+            durationMinutes: 10,
+          },
+        });
+        await ctx.scheduler.runAfter(0, internal.llmRunner.processNextJob, {});
+      }
+    }
 
     // Check for existing session
     const existingSession = await ctx.db
@@ -281,6 +364,29 @@ export const validateInviteAndCreateSession = mutation({
       serverNow: now
     };
   }
+});
+
+export const getCandidateSessionOutcome = query({
+  args: {
+    sessionId: v.id("interviewSessions"),
+    tokenHash: v.string(),
+  },
+  handler: async (ctx, args) => {
+    const session = await ctx.db.get(args.sessionId);
+    if (!session) return null;
+
+    const invite = await ctx.db.get(session.inviteId);
+    if (!invite || invite.tokenHash !== args.tokenHash) return null;
+
+    const application = await ctx.db.get(session.applicationId);
+
+    return {
+      sessionStatus: session.status,
+      applicationStatus: application?.status ?? null,
+      completedAt: session.completedAt ?? null,
+      updatedAt: session.updatedAt,
+    };
+  },
 });
 
 export const authorizeJoin = query({

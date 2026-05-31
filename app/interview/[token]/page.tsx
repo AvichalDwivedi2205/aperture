@@ -3,7 +3,7 @@
 import { use, useState, useCallback, useEffect, useRef } from "react";
 import { useMutation } from "convex/react";
 import { api } from "@/convex/_generated/api";
-import { InterviewRoom } from "@/components/InterviewRoom";
+import { InterviewRoom, type InterviewEndOutcome } from "@/components/InterviewRoom";
 import { Btn, Icon } from "@/components/ui";
 import { C, R } from "@/lib/design-tokens";
 import type { Id } from "@/convex/_generated/dataModel";
@@ -21,6 +21,13 @@ type SessionData = {
   serverNow: number;
 };
 
+type FinalizeResult = {
+  ok: boolean;
+  reason?: string;
+  sessionStatus?: string;
+  applicationStatus?: string;
+};
+
 async function hashInviteToken(inviteToken: string): Promise<string> {
   const encoder = new TextEncoder();
   const data = encoder.encode(inviteToken);
@@ -33,6 +40,14 @@ function getErrorMessage(error: unknown, fallback: string): string {
   if (!(error instanceof Error)) return fallback;
   if (error.message.includes("Invalid invite")) return "Invalid or expired invite.";
   return error.message;
+}
+
+function outcomeFromFinalize(result: FinalizeResult | null | undefined): InterviewEndOutcome {
+  if (!result || result.ok) return "completed";
+  if (result.reason === "missing_candidate_transcript" || result.applicationStatus === "Evaluation Failed") {
+    return "evaluation_failed";
+  }
+  return "connection_lost";
 }
 
 export default function InterviewPage({ params }: { params: Promise<{ token: string }> }) {
@@ -53,6 +68,8 @@ export default function InterviewPage({ params }: { params: Promise<{ token: str
   const [setupStep, setSetupStep] = useState<"pre" | "mic-test">("pre");
   const [micLevel, setMicLevel] = useState(0);
   const [sessionFinalized, setSessionFinalized] = useState(false);
+  const [doneOutcome, setDoneOutcome] = useState<InterviewEndOutcome>("completed");
+  const [finalizeError, setFinalizeError] = useState<string | null>(null);
   const micTestCleanupRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
@@ -72,9 +89,18 @@ export default function InterviewPage({ params }: { params: Promise<{ token: str
 
         const result = await validateInvite({ tokenHash: nextTokenHash });
         if (!cancelled) {
-          setSession(result as SessionData);
+          const sessionData = result as SessionData;
+          setSession(sessionData);
           setTokenHash(nextTokenHash);
-          setStage(result.status === "started" ? "live" : "ready");
+          if (sessionData.status === "completed") {
+            setDoneOutcome("completed");
+            setStage("done");
+          } else if (sessionData.status === "failed") {
+            setDoneOutcome("evaluation_failed");
+            setStage("done");
+          } else {
+            setStage(sessionData.status === "started" ? "live" : "ready");
+          }
         }
       } catch (err: unknown) {
         if (!cancelled) {
@@ -152,16 +178,42 @@ export default function InterviewPage({ params }: { params: Promise<{ token: str
     }
   }, [session, tokenHash]);
 
-  const finalizeSession = useCallback(async () => {
-    if (!session || !tokenHash || completionRequestedRef.current) return;
+  const finalizeSession = useCallback(async (): Promise<FinalizeResult | null> => {
+    if (!session || !tokenHash) return null;
+    if (completionRequestedRef.current) return null;
     completionRequestedRef.current = true;
     setSessionFinalized(true);
+    setFinalizeError(null);
     try {
-      await requestComplete({ sessionId: session.sessionId, tokenHash });
+      const result = (await requestComplete({
+        sessionId: session.sessionId,
+        tokenHash,
+      })) as FinalizeResult;
+      if (!result?.ok) {
+        setFinalizeError(
+          result?.reason === "missing_candidate_transcript"
+            ? "We could not capture enough spoken responses to score this interview."
+            : "We could not confirm interview completion on the server.",
+        );
+      }
+      return result;
     } catch (err: unknown) {
-      console.error(getErrorMessage(err, "Failed to finalize interview session"));
+      const message = getErrorMessage(err, "Failed to finalize interview session");
+      setFinalizeError(message);
+      console.error(message);
+      return { ok: false, reason: "finalize_error" };
     }
   }, [requestComplete, session, tokenHash]);
+
+  const handleInterviewEnded = useCallback((outcome: InterviewEndOutcome) => {
+    explicitEndRef.current = true;
+    if (disconnectTimerRef.current) {
+      clearTimeout(disconnectTimerRef.current);
+      disconnectTimerRef.current = null;
+    }
+    setDoneOutcome(outcome);
+    setStage("done");
+  }, []);
 
   const handleDisconnect = useCallback(() => {
     if (explicitEndRef.current || completionRequestedRef.current) {
@@ -171,18 +223,16 @@ export default function InterviewPage({ params }: { params: Promise<{ token: str
       clearTimeout(disconnectTimerRef.current);
     }
     disconnectTimerRef.current = setTimeout(() => {
-      void finalizeSession();
-      setError("Connection lost. Refresh to rejoin the active interview.");
+      void (async () => {
+        const result = await finalizeSession();
+        handleInterviewEnded(outcomeFromFinalize(result) ?? "connection_lost");
+      })();
     }, 10000);
-  }, [finalizeSession]);
+  }, [finalizeSession, handleInterviewEnded]);
 
   const handleEndInterview = useCallback(async () => {
-    explicitEndRef.current = true;
-    if (disconnectTimerRef.current) {
-      clearTimeout(disconnectTimerRef.current);
-      disconnectTimerRef.current = null;
-    }
-    await finalizeSession();
+    const result = await finalizeSession();
+    return result ?? { ok: false };
   }, [finalizeSession]);
 
   useEffect(() => {
@@ -204,13 +254,14 @@ export default function InterviewPage({ params }: { params: Promise<{ token: str
   }
 
   if (stage === "done") {
+    const doneCopy = getDoneScreenCopy(doneOutcome, session?.roleName, finalizeError);
     return (
       <CenteredInterviewState
-        icon="check"
-        iconBg={C.greenLight}
-        iconColor={C.greenDark}
-        title="Interview Complete"
-        description={`Thank you for completing the AI interview${session?.roleName ? ` for ${session.roleName}` : ""}. Your responses have been recorded and will be reviewed by the hiring team. You'll hear back about next steps.`}
+        icon={doneCopy.icon}
+        iconBg={doneCopy.iconBg}
+        iconColor={doneCopy.iconColor}
+        title={doneCopy.title}
+        description={doneCopy.description}
       />
     );
   }
@@ -223,11 +274,13 @@ export default function InterviewPage({ params }: { params: Promise<{ token: str
         roleName={session?.roleName ?? "Role"}
         interviewPlan={session?.interviewPlan}
         startedAt={session?.startedAt}
+        sessionId={session?.sessionId}
+        tokenHash={tokenHash}
         onDisconnect={handleDisconnect}
         onError={(message) => setError(message)}
         onRetryAgent={retryAgentDispatch}
         onEndInterview={handleEndInterview}
-        onEnd={() => setStage("done")}
+        onEnd={handleInterviewEnded}
         sessionFinalized={sessionFinalized || session?.status === "completed"}
       />
     );
@@ -293,6 +346,46 @@ export default function InterviewPage({ params }: { params: Promise<{ token: str
       </div>
     </div>
   );
+}
+
+function getDoneScreenCopy(
+  outcome: InterviewEndOutcome,
+  roleName?: string,
+  finalizeError?: string | null,
+) {
+  const roleSuffix = roleName ? ` for ${roleName}` : "";
+  if (outcome === "evaluation_failed") {
+    return {
+      icon: "alert-tri",
+      iconBg: C.redLight,
+      iconColor: C.redDark,
+      title: "Interview Could Not Be Scored",
+      description:
+        finalizeError ??
+        `We received your session${roleSuffix}, but not enough spoken responses were captured to generate a score. The recruiting team has been notified.`,
+    };
+  }
+  if (outcome === "connection_lost") {
+    return {
+      icon: "alert-tri",
+      iconBg: C.redLight,
+      iconColor: C.redDark,
+      title: "Interview Ended Early",
+      description:
+        finalizeError ??
+        `Your connection dropped before we could fully confirm completion${roleSuffix}. If you were not finished, contact the recruiting team for a new invite.`,
+    };
+  }
+  return {
+    icon: "check",
+    iconBg: C.greenLight,
+    iconColor: C.greenDark,
+    title: "Interview Complete",
+    description:
+      finalizeError
+        ? `${finalizeError} Your session${roleSuffix} was still recorded where possible.`
+        : `Thank you for completing the AI interview${roleSuffix}. Your responses have been recorded and will be reviewed by the hiring team.`,
+  };
 }
 
 function ApertureLogo({ size, fontSize, margin }: { size: number; fontSize: number; margin?: string }) {

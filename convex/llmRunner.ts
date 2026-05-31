@@ -17,6 +17,7 @@ import {
   type ResumeExtract,
   type Rubric,
 } from "./llmSchemas";
+import { sanitizeVoiceInterviewPlan } from "./interviewPlanVoice";
 
 type Job = Doc<"llmJobs">;
 type MustHaveStatus = "strong" | "equivalent" | "partial" | "missing";
@@ -344,7 +345,7 @@ You MUST return ALL of these fields:
         roleRubric: (rubric ?? null) as Rubric | null,
         resumeExtract: input.resumeExtract as ResumeExtract | null,
         atsEvaluation: evaluation,
-      durationMinutes: 10,
+      durationMinutes: 12,
       },
       provider: job.provider,
       model: job.model,
@@ -364,36 +365,32 @@ async function handleGenerateInterviewPlan(ctx: ActionCtx, job: Job): Promise<st
     durationMinutes?: number;
   };
 
-  const plan = await generateJson({
-    system: `You create structured voice interview plans for a live AI screening call.
+  const rawPlan = await generateJson({
+    system: `You generate a SHORT 4-question screening that a candidate completes before the interview round. Keep it light and conversational — a quick chat about their experience, NOT a technical test, a quiz, or a deep-dive interview.
 
-Prioritize resume truthfulness and role fit:
-- Return exactly 4 core questions. No more, no fewer.
-- At least 1 claim_verification question targeting claimsNeedingVerification or vagueClaims.
-- At least 1 resume_depth question on a specific project or role from the resume.
-- At least 1 technical_depth or problem_solving question tied to must-have skills for technical roles.
-- At least 1 product_depth question for product-heavy roles, or role_fit if role is not product-heavy.
-- At least 1 behavioral, communication, or motivation question.
-- Avoid vague questions. Every question must request concrete evidence.
+The questions should draw out what the candidate has actually worked on: which parts of the tech or which features they personally handled, and roughly how they built them. Stay at a natural, high level — do not push for deep internals.
 
-Each question must include:
-- category: one of claim_verification, resume_depth, technical_depth, product_depth, behavioral, role_fit, problem_solving, communication, motivation
-- question: conversational wording for voice that asks for depth.
-- followUp: one targeted follow-up only if answer is vague or missing evidence.
-- evaluationCriteria: what strong evidence looks like.
-- timeMinutes: per-question budget. Total should be 10.
-- resumeClaim: optional claim being tested (required for claim_verification)
+Question rules:
+- Return exactly 4 questions. No more, no fewer.
+- Questions 1–3 must each reference a specific claim, project, company, role, or skill from THIS candidate's resume. No generic questions.
+- Keep each question simple, open, and conversational — answerable in 1–2 minutes of natural talking.
+- For the resume questions, ask which part of the tech or which feature they personally handled and roughly how they built it. Do NOT grill on system design, architecture, scaling, optimization, exact metrics, tradeoffs, or "how did you ensure / scale / handle X".
+- Question 1: ask them to walk through one specific, high-impact resume claim — what part of it they personally built or handled, and roughly how (category: claim_verification, include resumeClaim).
+- Question 2: ask about a specific role or project from the resume — which part of the tech or which feature they personally handled, and how they built it (category: resume_depth).
+- Question 3: ask about a specific skill or area the role needs that also appears on their resume — where they used it and what they built with it (category: role_fit).
+- Question 4: a light, friendly, forward-looking question asking what recent development in their field they are most excited about right now. Do NOT tie it to the resume and do NOT go deep (category: motivation).
+- followUp: ONE short, plain follow-up per question, used only if the first answer is too thin. It is NOT a deeper technical probe.
+- evaluationCriteria: describe what a clear, specific answer looks like for this question.
+- timeMinutes: budget per question; total must equal durationMinutes.
 
-Question style:
-- For technical claims, ask them to walk through how they built it: architecture, components, data flow, tools, tradeoffs, failure modes, and direct contribution.
-- For product claims, ask them to walk through user problem, target user, metric, prioritization, launch/iteration, tradeoffs, and their direct contribution.
-- For behavioral/leadership claims, ask for situation, decision, people/tradeoff, outcome, and lesson.
+Scripts:
+- openingScript: warm, natural welcome. State the candidate's name and the role, and that this is a short screening before the interview round — about 10 minutes. Nothing else.
+- closingScript: brief, warm close. Thank them and say the team will be in touch.
 
 Also return:
-- verificationTargets: merged list of claims to probe
-- roleFitCriteria: must-have skills or capabilities to assess
-- openingScript and closingScript for the voice agent
-- totalMinutes matching the sum of question budgets (default 10)`,
+- verificationTargets: the specific resume topics these questions touch on
+- roleFitCriteria: the must-have capabilities from the rubric
+- totalMinutes: sum of question budgets`,
     user: JSON.stringify({
       roleRubric: input.roleRubric,
       resumeExtract: input.resumeExtract,
@@ -404,6 +401,8 @@ Also return:
     maxTokens: 2200,
     schema: interviewPlanSchema,
   });
+
+  const plan = sanitizeVoiceInterviewPlan(rawPlan as InterviewPlan);
 
   const artifactId = await ctx.runMutation(internal.artifacts.saveInterviewPlan, {
     applicationId: input.applicationId,
@@ -488,7 +487,7 @@ You MUST return ALL of these fields:
     kind: "generate_report",
     entityId: job.entityId,
     entityTable: job.entityTable,
-    inputHash: `report_${job.entityId}_${Date.now()}`,
+    inputHash: `report_${input.sessionId}`,
     inputSnapshot: {
       ...input,
       interviewEvaluation: evaluation,
@@ -499,6 +498,8 @@ You MUST return ALL of these fields:
     provider: job.provider,
     model: job.model
   });
+
+  await ctx.scheduler.runAfter(0, internal.llmRunner.processNextJob, {});
 
   return String(artifactId);
 }

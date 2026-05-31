@@ -208,14 +208,14 @@ export const listPendingJobs = internalQuery({
       .withIndex("by_status_and_nextRunAt", (q) =>
         q.eq("status", "queued").lte("nextRunAt", now)
       )
-      .take(10);
+      .take(25);
 
     const retrying = await ctx.db
       .query("llmJobs")
       .withIndex("by_status_and_nextRunAt", (q) =>
         q.eq("status", "retrying").lte("nextRunAt", now)
       )
-      .take(10);
+      .take(25);
 
     return [...queued, ...retrying];
   }
