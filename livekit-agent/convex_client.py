@@ -30,6 +30,17 @@ class InterviewTurn:
 
 
 @dataclass
+class FinalRoundTurn:
+    session_id: str
+    speaker: str
+    participant_identity: str
+    turn_index: int
+    text: str
+    at_ms: int
+    scenario_index: int | None = None
+
+
+@dataclass
 class ConvexClient:
     deploy_url: str = field(default_factory=lambda: os.environ["CONVEX_URL"])
     agent_secret: str = field(default_factory=lambda: os.environ["AGENT_SHARED_SECRET"])
@@ -136,3 +147,29 @@ class ConvexClient:
                 await asyncio.sleep(0.5 * (2 ** (attempt - 1)))
         assert last_error is not None
         raise last_error
+
+
+@dataclass
+class FinalRoundConvexClient(ConvexClient):
+    async def get_final_round_context(self, session_id: str) -> dict[str, Any]:
+        return await self._post_json("/api/agent/final-round/session-plan", {"sessionId": session_id})
+
+    async def record_final_round_turn(self, turn: FinalRoundTurn) -> None:
+        await self._post_json("/api/agent/final-round/turn", {
+            "sessionId": turn.session_id,
+            "scenarioIndex": turn.scenario_index,
+            "speaker": turn.speaker,
+            "participantIdentity": turn.participant_identity,
+            "turnIndex": turn.turn_index,
+            "text": turn.text,
+            "atMs": turn.at_ms,
+        })
+
+    async def mark_final_round_complete(self, session_id: str) -> dict[str, Any]:
+        return await self._post_json("/api/agent/final-round/session-complete", {"sessionId": session_id})
+
+    async def mark_final_round_failed(self, session_id: str, reason: str) -> None:
+        await self._post_json("/api/agent/final-round/session-failed", {
+            "sessionId": session_id,
+            "reason": reason,
+        })

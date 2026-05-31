@@ -21,7 +21,11 @@ from livekit.agents import (
 from livekit.plugins import elevenlabs, google, openai
 
 from convex_client import ConvexClient, InterviewTurn, SessionInactiveError
-from interview_workflow import InterviewUserData, build_interview_task_group
+from interview_workflow import (
+    InterviewUserData,
+    build_interview_task_group,
+    wait_for_closing_playout,
+)
 from prompts import build_agent_instructions, ensure_plan
 from session_lifecycle import mark_complete, mark_failed, wait_for_global_timeout, watch_candidate_disconnect
 
@@ -33,7 +37,6 @@ logger = logging.getLogger("aperture-agent")
 
 CONTROL_TOPIC = "aperture.interview.control"
 STATE_TOPIC = "aperture.interview.state"
-READY_TO_BEGIN = "ready_to_begin"
 DONE_ANSWERING = "done_answering"
 
 
@@ -133,7 +136,7 @@ def parse_control_message(payload: bytes) -> str | None:
         return None
 
     message_type = data.get("type")
-    if message_type in {READY_TO_BEGIN, DONE_ANSWERING}:
+    if message_type == DONE_ANSWERING:
         return message_type
     return None
 
@@ -164,6 +167,12 @@ def commit_user_turn_from_control(session: AgentSession, session_id: str) -> asy
 
     future.add_done_callback(_done)
     return future
+
+
+def commit_done_answering_turn(session: AgentSession, session_id: str) -> asyncio.Future[str]:
+    """Stop capture and let commit_user_turn generate exactly one interviewer reply."""
+    session.input.set_audio_enabled(False)
+    return commit_user_turn_from_control(session, session_id)
 
 
 class InterviewerAgent(Agent):
@@ -275,6 +284,18 @@ server = AgentServer()
 async def entrypoint(ctx: agents.JobContext):
     await ctx.connect()
 
+    if ctx.room.name.startswith("final-round-"):
+        from final_round_agent import build_final_round_llm, extract_final_round_session_id, run_final_round_session
+
+        logger.info(
+            "final_round_job_start room=%s session_id=%s job_id=%s",
+            ctx.room.name,
+            extract_final_round_session_id(ctx),
+            getattr(ctx.job, "id", "unknown"),
+        )
+        await run_final_round_session(ctx, build_final_round_llm)
+        return
+
     session_id = extract_session_id(ctx)
     logger.info(
         "job_start room=%s session_id=%s job_id=%s dispatch_id=%s",
@@ -303,14 +324,21 @@ async def entrypoint(ctx: agents.JobContext):
     done = asyncio.Event()
     completion_started = False
     closing_started = False
-    interview_started = False
+    interview_started = True
     active_user_turn = False
 
+    timeout_task: asyncio.Task[None] | None = None
+
     async def publish_closing_started() -> None:
-        nonlocal closing_started
+        nonlocal closing_started, timeout_task
         if closing_started:
             return
         closing_started = True
+        if timeout_task and not timeout_task.done():
+            timeout_task.cancel()
+        if isinstance(session.userdata, InterviewUserData):
+            session.userdata.closing_playout_done.clear()
+            session.userdata.closing_playout_started = False
         try:
             await publish_ui_event(
                 ctx.room,
@@ -350,15 +378,17 @@ async def entrypoint(ctx: agents.JobContext):
                 completion,
             )
             await mark_failed(convex, session_id, reason="session_completion_not_confirmed")
-            if completion and completion.get("reason") == "missing_candidate_transcript":
-                try:
-                    await publish_ui_event(
-                        ctx.room,
-                        session_id,
-                        {"type": "interview_completed"},
-                    )
-                except Exception:
-                    logger.exception("publish_interview_completed_failed session_id=%s", session_id)
+            try:
+                await publish_ui_event(
+                    ctx.room,
+                    session_id,
+                    {
+                        "type": "interview_failed",
+                        "reason": completion.get("reason") if completion else "unknown",
+                    },
+                )
+            except Exception:
+                logger.exception("publish_interview_failed session_id=%s", session_id)
             done.set()
             return
         try:
@@ -402,6 +432,18 @@ async def entrypoint(ctx: agents.JobContext):
 
     @session.on("agent_state_changed")
     def on_agent_state_changed(ev):
+        if (
+            closing_started
+            and isinstance(session.userdata, InterviewUserData)
+            and session.userdata.closing_playout_started
+            and ev.old_state == "speaking"
+            and ev.new_state in {"listening", "idle"}
+        ):
+            session.userdata.closing_playout_done.set()
+        if ev.new_state in {"thinking", "speaking"}:
+            session.input.set_audio_enabled(False)
+        elif not closing_started and ev.new_state in {"listening", "idle"}:
+            session.input.set_audio_enabled(True)
         recorder._fire_and_log(
             publish_ui_event(
                 ctx.room,
@@ -476,7 +518,7 @@ async def entrypoint(ctx: agents.JobContext):
 
     @ctx.room.on("data_received")
     def on_data_received(data_packet: rtc.DataPacket):
-        nonlocal interview_started, active_user_turn
+        nonlocal active_user_turn
         action = parse_control_message(data_packet.data)
         if not action:
             return
@@ -494,24 +536,21 @@ async def entrypoint(ctx: agents.JobContext):
             ),
             "publish_control_received",
         )
-        if action == READY_TO_BEGIN:
-            interview_started = True
-            active_user_turn = False
-            if isinstance(session.userdata, InterviewUserData):
-                session.userdata.ready_to_begin = True
-            session.generate_reply(
-                user_input="I'm ready to begin the interview.",
-                instructions=(
-                    "The candidate clicked the I'm ready button. Treat this as confirmation "
-                    "they are ready and call begin_interview now."
-                ),
-                allow_interruptions=False,
-            )
-        elif action == DONE_ANSWERING:
-            active_user_turn = False
-            commit_user_turn_from_control(session, session_id)
+        if action != DONE_ANSWERING:
+            return
+
+        active_user_turn = False
+        commit_done_answering_turn(session, session_id)
 
     async def on_timeout() -> None:
+        if completion_started or closing_started or done.is_set():
+            logger.info(
+                "timeout_skipped session_id=%s completion_started=%s closing_started=%s",
+                session_id,
+                completion_started,
+                closing_started,
+            )
+            return
         waited_seconds = 0
         while active_user_turn and waited_seconds < 180 and not done.is_set():
             if waited_seconds == 0:
@@ -519,19 +558,27 @@ async def entrypoint(ctx: agents.JobContext):
             await asyncio.sleep(5)
             waited_seconds += 5
         await publish_closing_started()
+        if isinstance(session.userdata, InterviewUserData):
+            session.userdata.closing_playout_done.clear()
+            session.userdata.closing_playout_started = True
         await session.generate_reply(
             instructions=(
                 "Time is up. Do not ask another question. Deliver this closing script and say goodbye: "
                 f"{plan['closingScript']}"
             ),
             allow_interruptions=False,
+            tools=[],
+            tool_choice="none",
         )
-        await asyncio.sleep(8)
+        if isinstance(session.userdata, InterviewUserData):
+            await wait_for_closing_playout(session.userdata)
+        else:
+            await asyncio.sleep(8)
         await complete_once()
 
     timeout_task = asyncio.create_task(
         wait_for_global_timeout(
-            total_minutes=int(plan.get("totalMinutes", 8)),
+            total_minutes=int(plan.get("totalMinutes", 10)),
             grace_seconds=120,
             on_timeout=on_timeout,
         )

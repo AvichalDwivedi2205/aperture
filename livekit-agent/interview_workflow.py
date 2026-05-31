@@ -6,13 +6,15 @@ import asyncio
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Literal
 
-from livekit.agents import AgentTask, RunContext, function_tool
+from livekit.agents import AgentTask, ChatContext, ChatMessage, RunContext, function_tool
 from livekit.agents.beta.workflows import TaskGroup
 
 from convex_client import ConvexClient
 from prompts import (
+    QuestionPhase,
     build_closing_instructions,
     build_greeting_instructions,
+    build_post_commit_instructions,
     build_question_instructions,
     ensure_plan,
 )
@@ -37,35 +39,106 @@ class InterviewUserData:
     role_name: str
     ctx: dict[str, Any]
     convex: ConvexClient
-    ready_to_begin: bool = False
+    in_greeting: bool = True
     answers: list[QuestionAnswer] = field(default_factory=list)
+    question_phase: QuestionPhase = "awaiting_primary"
+    follow_up_asked: bool = False
+    current_question_index: int = -1
+    current_question: dict[str, Any] | None = None
+    closing_playout_done: asyncio.Event = field(default_factory=asyncio.Event)
+    closing_playout_started: bool = False
+
+
+async def wait_for_closing_playout(
+    userdata: InterviewUserData,
+    *,
+    timeout_seconds: float = 25.0,
+    minimum_seconds: float = 2.0,
+) -> None:
+    """Wait until closing TTS finishes (agent speaking -> listening/idle)."""
+    await asyncio.sleep(minimum_seconds)
+    if userdata.closing_playout_done.is_set():
+        return
+    try:
+        await asyncio.wait_for(
+            userdata.closing_playout_done.wait(),
+            timeout=timeout_seconds,
+        )
+    except asyncio.TimeoutError:
+        pass
+
+
+def build_prompt_only_reply_options(instructions: str) -> dict[str, Any]:
+    """Build opening speech options that cannot advance the workflow."""
+    return {
+        "instructions": instructions,
+        "allow_interruptions": False,
+        "tools": [],
+        "tool_choice": "none",
+    }
+
+
+def prepare_question_turn_instructions(
+    userdata: InterviewUserData,
+    question: dict[str, Any],
+) -> str:
+    """Build one-shot instructions for the reply to a committed candidate answer."""
+    instructions = build_post_commit_instructions(
+        userdata.question_phase,
+        userdata.follow_up_asked,
+        question,
+    )
+    if (
+        userdata.question_phase == "awaiting_primary"
+        and (question.get("followUp") or "").strip()
+    ):
+        userdata.question_phase = "awaiting_follow_up"
+        userdata.follow_up_asked = True
+    return instructions
 
 
 class GreetingTask(AgentTask[bool]):
     def __init__(self, ctx: dict[str, Any]) -> None:
         super().__init__(
             instructions=(
-                "Welcome the candidate, deliver the opening script, and confirm they can hear you. "
-                "Wait until the candidate presses the ready button and their turn is committed. "
-                "When they are ready to begin, call begin_interview."
+                "Open the interview: greet the candidate, ask for their name and a brief "
+                "self-introduction, then wait. After they answer, call begin_interview."
             ),
         )
         self._ctx = ctx
 
     async def on_enter(self) -> None:
-        await self.session.generate_reply(
-            instructions=build_greeting_instructions(self._ctx),
-            allow_interruptions=False,
+        # Do not capture the candidate's audio while the intro is playing — their
+        # responses must not be taken until the introduction has finished.
+        self.session.input.set_audio_enabled(False)
+        await self.session.generate_reply(**build_prompt_only_reply_options(
+            build_greeting_instructions(self._ctx),
+        ))
+        # Intro delivered: now accept the candidate's name + self-introduction.
+        self.session.input.set_audio_enabled(True)
+
+    async def on_user_turn_completed(
+        self,
+        turn_ctx: ChatContext,
+        new_message: ChatMessage,
+    ) -> None:
+        turn_ctx.add_message(
+            role="system",
+            content=(
+                "The candidate just shared their name and a brief introduction. "
+                "Acknowledge them warmly by name in one short sentence, then call begin_interview "
+                "to move straight into the questions. Do not re-explain the interview or how many "
+                "questions there are."
+            ),
         )
 
     @function_tool
     async def begin_interview(self, context: RunContext) -> str:
-        """Use when the candidate confirms they are ready to start the interview."""
+        """Use after the candidate has given their name and brief self-introduction."""
         userdata: InterviewUserData = self.session.userdata
-        if not userdata.ready_to_begin:
-            return "The candidate has not pressed the ready button yet. Wait for their confirmation."
+        userdata.in_greeting = False
         self.complete(True)
-        return "The candidate is ready. Start the interview."
+        return "Thanks. Start the interview questions now."
 
 
 class InterviewQuestionTask(AgentTask[QuestionAnswer]):
@@ -82,13 +155,28 @@ class InterviewQuestionTask(AgentTask[QuestionAnswer]):
         self._question_index = question_index
         self._ctx = ctx
 
+    def _reset_question_state(self) -> None:
+        userdata: InterviewUserData = self.session.userdata
+        userdata.question_phase = "awaiting_primary"
+        userdata.follow_up_asked = False
+        userdata.current_question_index = self._question_index
+        userdata.current_question = self._question
+
     async def on_enter(self) -> None:
-        await self.session.generate_reply(
-            instructions=(
-                f"Ask this question naturally: {self._question['question']}. "
-                "Then wait for the candidate to finish and press Done answering."
-            ),
-            allow_interruptions=False,
+        self._reset_question_state()
+        await self.session.generate_reply(**build_prompt_only_reply_options(
+            f"Ask only this one question naturally, then stop and wait: {self._question['question']}",
+        ))
+
+    async def on_user_turn_completed(
+        self,
+        turn_ctx: ChatContext,
+        new_message: ChatMessage,
+    ) -> None:
+        userdata: InterviewUserData = self.session.userdata
+        turn_ctx.add_message(
+            role="system",
+            content=prepare_question_turn_instructions(userdata, self._question),
         )
 
     async def _persist_answer(
@@ -126,7 +214,9 @@ class InterviewQuestionTask(AgentTask[QuestionAnswer]):
         confidence: Literal["high", "medium", "low"],
         needs_follow_up: bool = False,
     ) -> None:
-        """Record the candidate's answer and advance to the next question."""
+        """Use only after the candidate answers and clicks Done answering. Record the answer and advance."""
+        userdata: InterviewUserData = self.session.userdata
+        userdata.question_phase = "ready_to_advance"
         answer = await self._persist_answer(summary, confidence, needs_follow_up)
         self.complete(answer)
 
@@ -149,14 +239,16 @@ class ClosingTask(AgentTask[bool]):
         self._on_closing_started = on_closing_started
 
     async def on_enter(self) -> None:
+        userdata: InterviewUserData = self.session.userdata
+        userdata.closing_playout_done.clear()
+        userdata.closing_playout_started = False
         if self._on_closing_started:
             await self._on_closing_started()
-        await self.session.generate_reply(
-            instructions=build_closing_instructions(self._ctx),
-            allow_interruptions=False,
-        )
-        if self._auto_complete_delay_seconds > 0:
-            await asyncio.sleep(self._auto_complete_delay_seconds)
+        userdata.closing_playout_started = True
+        await self.session.generate_reply(**build_prompt_only_reply_options(
+            build_closing_instructions(self._ctx),
+        ))
+        await wait_for_closing_playout(userdata)
         if not self.done():
             self.complete(True)
 

@@ -34,6 +34,22 @@ Production worker:
 uv run agent.py start
 ```
 
+Run the LiveKit worker (handles screening interviews and final-round project defense):
+
+```bash
+uv run agent.py dev
+```
+
+Final-round rooms (`final-round-*`) are routed inside the same worker. You only need a separate process if you deploy the legacy standalone worker:
+
+```bash
+uv run final_round_agent.py dev
+```
+
+The final-round worker registers `aperture-final-round-v1`. It uses the same
+OpenAI Responses LLM and ElevenLabs STT/TTS credentials. Sales roleplays also
+load Silero VAD and the multilingual turn detector for natural interruptions.
+
 If you see `address already in use` on port 8081, another agent process is still running:
 
 ```bash
